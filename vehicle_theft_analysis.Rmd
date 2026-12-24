@@ -1,0 +1,261 @@
+---
+title: "Milwaukee Kia and Hyundai Vehicle Theft Analysis"
+author: "Amber Marquiss"
+date: "2026-10-07"
+output: html_document
+---
+
+## Project overview
+
+Explore historical Milwaukee and other reporting-location vehicle theft patterns from 2019–2022. The project demonstrates multi-source data preparation, coverage checks, visualization, and a hypothetical manufacturer-supported prevention partnership. These counts describe reported thefts, not individual vehicle risk or the effect of a prevention program. Run this report from the repository root with the four original files in `data/`.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+#packages
+library(tidyverse)
+library(readxl)
+library(treemapify)
+library(ggplot2)
+```
+
+```{r}
+#folders and filenames
+DATA_FOLDER <- "data"
+OUTPUT_FOLDER <- "visualizations"
+files <- c("KiaHyundaiMilwaukeeData.csv", "kiaHyundaiThefts.csv",
+           "carTheftsMap.csv", "Motherboard VICE News Kia Hyundai Theft Data.xlsx")
+missing_files <- files[!file.exists(file.path(DATA_FOLDER, files))]
+if (length(missing_files) > 0) {
+  stop(paste("Place the original files in data/:", paste(missing_files, collapse = ", ")))
+}
+dir.create(OUTPUT_FOLDER, recursive = TRUE, showWarnings = FALSE)
+
+#read files
+milwaukee <- read_csv(file.path(DATA_FOLDER, files[1]), show_col_types = FALSE)
+cities <- read_csv(file.path(DATA_FOLDER, files[2]), show_col_types = FALSE)
+map_data <- read_csv(file.path(DATA_FOLDER, files[3]),
+                    col_types = cols(.default = col_character()), na = c("", "NA", "-"))
+
+#convert month abbreviations to dates and calculate total thefts and shares
+milwaukee <- mutate(milwaukee,
+  month_number = match(month, month.abb),
+  date = as.Date(sprintf("%04d-%02d-01", year, month_number)),
+  total_thefts = countKiaHyundaiThefts + countOtherThefts,
+  calculated_share = countKiaHyundaiThefts / total_thefts)
+cities <- mutate(cities,
+  month_number = match(month, month.abb),
+  date = as.Date(sprintf("%04d-%02d-01", year, month_number)),
+  total_thefts = countKiaHyundaiThefts + countOtherThefts,
+  calculated_share = countKiaHyundaiThefts / total_thefts)
+
+#remove commas and convert annual theft counts to numbers
+count_columns <- paste0("countCarThefts", 2019:2022)
+for (column_name in count_columns) {
+  map_data[[column_name]] <- as.numeric(gsub(",", "", map_data[[column_name]]))
+}
+
+#read and reshape 
+#row 1 contains city names; row 2 contains metric names
+#each reporting location has three columns: Kia/Hyundai, All, and Percent
+raw_excel <- read_excel(file.path(DATA_FOLDER, files[4]), sheet = "Data",
+                       col_names = FALSE, col_types = "text", .name_repair = "minimal")
+excel_dates <- as.Date(as.numeric(raw_excel[[1]][-(1:2)]), origin = "1899-12-30")
+city_starts <- seq(2, ncol(raw_excel), by = 3)
+workbook <- tibble()
+
+#extract each city's Kia/Hyundai counts then combine the results
+for (j in city_starts) {
+  one_city <- tibble(city = as.character(raw_excel[[j]][1]), date = excel_dates,
+                    kia_hyundai = as.numeric(raw_excel[[j]][-(1:2)]))
+  workbook <- bind_rows(workbook, one_city)
+}
+workbook$year <- as.integer(format(workbook$date, "%Y"))
+
+#calculate annual totals
+#keep years with 12 months and non-missing counts
+milwaukee_groups <- group_by(milwaukee, city, year)
+annual_milwaukee <- summarise(milwaukee_groups,
+  months = n_distinct(date),
+  observed_months = sum(!is.na(countKiaHyundaiThefts) & !is.na(countOtherThefts)),
+  kia_hyundai = sum(countKiaHyundaiThefts), other = sum(countOtherThefts),
+  .groups = "drop")
+annual_milwaukee <- filter(annual_milwaukee, months == 12, observed_months == 12)
+annual_milwaukee <- mutate(annual_milwaukee,
+  total = kia_hyundai + other, share = kia_hyundai / total)
+
+city_groups <- group_by(cities, city, year)
+annual_cities <- summarise(city_groups,
+  months = n_distinct(date),
+  observed_months = sum(!is.na(countKiaHyundaiThefts) & !is.na(countOtherThefts)),
+  kia_hyundai = sum(countKiaHyundaiThefts), other = sum(countOtherThefts),
+  .groups = "drop")
+annual_cities <- filter(annual_cities, months == 12, observed_months == 12)
+annual_cities <- mutate(annual_cities,
+  total = kia_hyundai + other, share = kia_hyundai / total)
+
+#annual shares use annual counts, rather than averaging monthly percentages
+comparison <- bind_rows(annual_cities, annual_milwaukee)
+comparison <- filter(comparison, year == 2022)
+
+#identify workbook cities with complete 2022 data
+workbook_2022 <- filter(workbook, year == 2022)
+workbook_groups <- group_by(workbook_2022, city)
+workbook_coverage <- summarise(workbook_groups,
+  months = n_distinct(date), observed_kia_months = sum(!is.na(kia_hyundai)),
+  kia_hyundai = sum(kia_hyundai), .groups = "drop")
+workbook_coverage <- mutate(workbook_coverage,
+  complete = months == 12 & observed_kia_months == 12)
+workbook_totals <- filter(workbook_coverage, complete, kia_hyundai > 0)
+
+#use agency rows with valid counts in all four years for supporting context
+#identifier shared by different agency names is a validation flag, not proof
+#of duplicate theft Keep the original rows
+identifier_flags <- map_data[!is.na(map_data$agency_ori) &
+  (duplicated(map_data$agency_ori) | duplicated(map_data$agency_ori, fromLast = TRUE)),
+  c("agency_ori", "geo_name")]
+print(identifier_flags)
+map_data$complete_four_years <- TRUE
+for (column_name in count_columns) {
+  valid_count <- !is.na(map_data[[column_name]]) & map_data[[column_name]] >= 0
+  map_data$complete_four_years <- map_data$complete_four_years & valid_count
+}
+map_complete <- filter(map_data, complete_four_years)
+map_trend <- pivot_longer(map_complete, cols = all_of(count_columns),
+                         names_to = "year", values_to = "thefts")
+map_trend$year <- as.integer(gsub("countCarThefts", "", map_trend$year))
+map_groups <- group_by(map_trend, year)
+map_trend <- summarise(map_groups, thefts = sum(thefts), .groups = "drop")
+
+#consistent chart formatting
+#orange represents Kia/Hyundai / blue represents other vehicles
+COLORS <- c("Kia/Hyundai" = "#C75B12", "Other vehicles" = "#326A96")
+theme_set(theme_minimal(base_size = 13) + theme(
+  plot.title = element_text(face = "bold", size = 18),
+  plot.subtitle = element_text(size = 11),
+  plot.caption = element_text(size = 9, hjust = 0),
+  panel.grid.minor = element_blank(), legend.position = "bottom"))
+
+#vISUAL 1: STACKED AREA
+monthly_long <- select(milwaukee, date, countKiaHyundaiThefts, countOtherThefts)
+monthly_long <- pivot_longer(monthly_long, cols = -date,
+                             names_to = "type", values_to = "thefts")
+monthly_long$type <- ifelse(monthly_long$type == "countKiaHyundaiThefts",
+                            "Kia/Hyundai", "Other vehicles")
+p1 <- ggplot(monthly_long, aes(date, thefts, fill = type)) + geom_area() +
+  scale_fill_manual(values = COLORS) + scale_y_continuous(labels = scales::comma) +
+  labs(title = "Milwaukee's theft mix changed sharply",
+       subtitle = "Monthly reported vehicle thefts, 2019-2022",
+       x = NULL, y = "Reported thefts", fill = NULL,
+       caption = "Source: Milwaukee CSV. Stacked layers show counts, not individual vehicle risk.")
+print(p1)
+ggsave(file.path(OUTPUT_FOLDER, "01_milwaukee_stacked_area.png"), p1,
+       width = 12, height = 7, dpi = 300, bg = "white")
+
+
+#vISUAL 2: DONUT
+m22 <- filter(annual_milwaukee, year == 2022)
+donut <- tibble(type = c("Kia/Hyundai", "Other vehicles"),
+                thefts = c(m22$kia_hyundai, m22$other))
+donut$share <- donut$thefts / sum(donut$thefts)
+donut$label <- paste0(donut$type, "\n", scales::percent(donut$share, accuracy = .1))
+donut_title <- paste0("Kia/Hyundai accounted for ",
+  scales::percent(m22$share, accuracy = .1), " of Milwaukee thefts in 2022")
+donut_subtitle <- paste0(scales::comma(m22$kia_hyundai), " of ",
+                         scales::comma(m22$total), " reported thefts")
+p2 <- ggplot(donut, aes(x = 2, y = thefts, fill = type)) +
+  geom_col(width = 1, color = "white") +
+  geom_text(aes(label = label), position = position_stack(vjust = .5),
+            color = "white", size = 4) +
+  coord_polar(theta = "y") + xlim(.5, 2.5) + scale_fill_manual(values = COLORS) +
+  theme_void(base_size = 13) +
+  theme(legend.position = "none", plot.title = element_text(face = "bold")) +
+  labs(title = donut_title, subtitle = donut_subtitle,
+       caption = "Source: Milwaukee CSV. Share of thefts, not share of registered vehicles.")
+print(p2)
+ggsave(file.path(OUTPUT_FOLDER, "02_milwaukee_2022_donut.png"), p2,
+       width = 12, height = 7, dpi = 300, bg = "white")
+
+
+#vISUAL 3: STACKED CATEGORICAL BARS
+city_long <- select(comparison, city, kia_hyundai, other, share)
+city_long <- pivot_longer(city_long, cols = c(kia_hyundai, other),
+                         names_to = "type", values_to = "thefts")
+city_long$type <- ifelse(city_long$type == "kia_hyundai", "Kia/Hyundai", "Other vehicles")
+p3 <- ggplot(city_long, aes(reorder(city, share), thefts, fill = type)) +
+  geom_col(position = position_fill(reverse = TRUE)) +
+  geom_text(aes(label = ifelse(type == "Kia/Hyundai",
+      scales::percent(share, accuracy = .1), "")),
+    position = position_fill(vjust = .5, reverse = TRUE),
+    color = "white", size = 3.5) + coord_flip() + scale_fill_manual(values = COLORS) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(title = "Compare the theft mix across reporting cities",
+       subtitle = "2022: cities with all 12 months; ordered by Kia/Hyundai share",
+       x = NULL, y = "Share of reported vehicle thefts", fill = NULL,
+       caption = paste0("Sources: multi-city and Milwaukee CSVs. ",
+                        "Different vehicle ownership mixes can affect these shares."))
+print(p3)
+ggsave(file.path(OUTPUT_FOLDER, "03_city_2022_stacked_bars.png"), p3,
+       width = 12, height = 8, dpi = 300, bg = "white")
+
+
+#vISUAL 4: TREEMAP
+#keep the top 10 cities and combine the remaining eligible cities.
+ranked <- arrange(workbook_totals, desc(kia_hyundai))
+ranked$position <- seq_len(nrow(ranked))
+ranked$group <- ifelse(ranked$position <= 10, ranked$city, "Other complete locations")
+ranked_groups <- group_by(ranked, group)
+ranked <- summarise(ranked_groups, thefts = sum(kia_hyundai), .groups = "drop")
+ranked$label <- paste0(ranked$group, "\n", scales::comma(ranked$thefts))
+p4 <- ggplot(ranked, aes(area = thefts, fill = thefts, label = label)) +
+  geom_treemap(color = "white") +
+  geom_treemap_text(place = "centre", grow = FALSE, reflow = TRUE, min.size = 3) +
+  scale_fill_gradient(low = "#F6D3B4", high = "#C75B12", guide = "none") +
+  labs(title = "Recorded Kia/Hyundai theft volume spans multiple cities",
+       subtitle = "2022 workbook: top 10 locations plus remaining complete locations",
+       caption = paste0("Source: Motherboard workbook, analyzed separately from CSVs. ",
+         nrow(workbook_totals), " locations with 12 observed months; incomplete locations excluded.\n",
+         "Tile area represents counts, not theft rates or a national estimate.")) +
+  theme_void(base_size = 13) + theme(plot.title = element_text(face = "bold"))
+print(p4)
+ggsave(file.path(OUTPUT_FOLDER, "04_workbook_2022_treemap.png"), p4,
+       width = 12, height = 7, dpi = 300, bg = "white")
+
+
+#vISUAL 5: AREA
+p5 <- ggplot(map_trend, aes(year, thefts)) + geom_area(fill = "#326A96", alpha = .3) +
+  geom_line(color = "#326A96", linewidth = 1) + geom_point(color = "#326A96", size = 3) +
+  geom_text(aes(label = scales::comma(thefts)), vjust = -.8, size = 4) +
+  scale_x_continuous(breaks = 2019:2022) +
+  scale_y_continuous(labels = scales::comma, expand = expansion(mult = c(0, .12))) +
+  labs(title = "The broader context: all-make vehicle theft counts",
+       subtitle = "Same reporting agency rows in each year; 2019-2022",
+       x = NULL, y = "Sum of reported theft counts",
+       caption = paste0("Source: carTheftsMap.csv. ", sum(map_data$complete_four_years),
+         " of ", nrow(map_data), " agency rows have valid counts in all four years.\n",
+         "Shared agency identifier requires verification. Not a national total or brand-specific."))
+print(p5)
+ggsave(file.path(OUTPUT_FOLDER, "05_all_make_agency_area.png"), p5,
+       width = 12, height = 7, dpi = 300, bg = "white")
+
+
+#vISUAL 6: LINE
+annual_long <- select(annual_milwaukee, year, kia_hyundai, other)
+annual_long <- pivot_longer(annual_long, cols = -year,
+                           names_to = "type", values_to = "thefts")
+annual_long$type <- ifelse(annual_long$type == "kia_hyundai",
+                          "Kia/Hyundai", "Other vehicles")
+p6 <- ggplot(annual_long, aes(year, thefts, color = type)) +
+  geom_line(linewidth = 1.2) + geom_point(size = 3) +
+  geom_text(aes(label = scales::comma(thefts)), vjust = -1, show.legend = FALSE) +
+  scale_color_manual(values = COLORS) + scale_x_continuous(breaks = 2019:2022) +
+  scale_y_continuous(labels = scales::comma, limits = c(0, NA),
+                     expand = expansion(mult = c(0, .12))) +
+  labs(title = "Below the peak, but still far above the starting point",
+       subtitle = "Milwaukee annual theft counts: Kia/Hyundai versus other vehicles",
+       x = NULL, y = "Reported thefts", color = NULL,
+       caption = "Source: Milwaukee CSV. The 2022 decline does not establish why thefts fell.")
+print(p6)
+ggsave(file.path(OUTPUT_FOLDER, "06_milwaukee_annual_lines.png"), p6,
+       width = 12, height = 7, dpi = 300, bg = "white")
+
+```
